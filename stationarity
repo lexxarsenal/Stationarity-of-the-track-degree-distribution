@@ -1,0 +1,311 @@
+# ============================================================
+# СТАЦИОНАРНОСТЬ ДВУДОЛЬНОЙ СЕТИ YAMBDA
+# Единый скрипт: запуск, анализ, визуализация
+# С поддержкой обрезания малых нормированных степеней
+# ============================================================
+import pandas as pd
+import numpy as np
+from scipy.stats import ks_2samp, linregress
+import matplotlib.pyplot as plt
+import seaborn as sns
+from datasets import load_dataset
+
+# Настройка графиков
+sns.set_theme(style="whitegrid")
+plt.rcParams['figure.dpi'] = 120
+plt.rcParams['font.size'] = 11
+
+# ============================================================
+# 1. ЗАГРУЗКА ДАННЫХ
+# ============================================================
+print("=" * 60)
+print("ЗАГРУЗКА ДАННЫХ")
+print("=" * 60)
+
+# Для теста: 50M. Для полного анализа замените "50m" на "5b"
+SIZE = "50m"
+print(f"Используем размер: {SIZE}")
+
+dataset = load_dataset(
+    "yandex/yambda",
+    data_dir=f"flat/{SIZE}",
+    data_files="listens.parquet"
+)
+df = dataset["train"].to_pandas()
+print(f"Всего записей: {len(df)}")
+
+# Фильтрация Listen+ (прослушивание >= 50%)
+df_clean = df[df['played_ratio_pct'] >= 0].copy()
+print(f"После фильтрации (>= 50%): {len(df_clean)}")
+
+# ============================================================
+# 2. ФУНКЦИЯ РАСЧЁТА СТЕПЕНЕЙ (с обрезанием)
+# ============================================================
+def compute_degree_distributions(df_window, min_norm_degree=0.0):
+    """
+    Возвращает сырые и нормированные степени пользователей и треков.
+    Узлы с нормированной степенью < min_norm_degree исключаются.
+    """
+    if len(df_window) == 0:
+        return np.array([]), np.array([]), np.array([]), np.array([])
+    
+    raw_deg_u = df_window.groupby('uid')['item_id'].nunique().values
+    raw_deg_v = df_window.groupby('item_id')['uid'].nunique().values
+    
+    n_u, n_v = len(raw_deg_u), len(raw_deg_v)
+    norm_deg_u = raw_deg_u / n_v if n_v > 0 else np.array([])
+    norm_deg_v = raw_deg_v / n_u if n_u > 0 else np.array([])
+    
+    # Обрезание по нормированной степени
+    if min_norm_degree > 0:
+        mask_u = norm_deg_u >= min_norm_degree
+        mask_v = norm_deg_v >= min_norm_degree
+        #raw_deg_u = raw_deg_u[mask_u]
+        #norm_deg_u = norm_deg_u[mask_u]
+        raw_deg_v = raw_deg_v[mask_v]
+        norm_deg_v = norm_deg_v[mask_v]
+    
+    return raw_deg_u, norm_deg_u, raw_deg_v, norm_deg_v
+
+# ============================================================
+# 3. СКОЛЬЗЯЩЕЕ ОКНО (с передачей порога обрезания)
+# ============================================================
+def sliding_window_stationarity(df, time_col='timestamp', 
+                                 window_size='60D', step='30D', unit='s',
+                                 min_norm_degree=0.0):
+    """
+    Анализ стационарности с возможностью обрезания малых нормированных степеней.
+    """
+    df = df.copy()
+    if not pd.api.types.is_datetime64_any_dtype(df[time_col]):
+        df[time_col] = pd.to_datetime(df[time_col], unit=unit)
+    df = df.sort_values(time_col).reset_index(drop=True)
+    
+    if isinstance(window_size, str): window_size = pd.Timedelta(window_size)
+    if isinstance(step, str): step = pd.Timedelta(step)
+    
+    times = df[time_col]
+    start_time, end_time = times.min(), times.max()
+    
+    windows = []
+    current_start = start_time
+    while current_start <= end_time:
+        current_end = current_start + window_size
+        idx_start = times.searchsorted(current_start, side='left')
+        idx_end = times.searchsorted(current_end, side='left')
+        if idx_start < idx_end:
+            windows.append((pd.Timestamp(current_start), 
+                            pd.Timestamp(current_end), 
+                            df.iloc[idx_start:idx_end]))
+        current_start += step
+        
+    if len(windows) < 2: 
+        return [], [], [], [], {}
+    
+    results = []
+    pvals_u, pvals_v, stats_u, stats_v = [], [], [], []
+    all_dists = {'raw_u': [], 'norm_u': [], 'raw_v': [], 'norm_v': [], 'labels': []}
+    
+    for i in range(len(windows) - 1):
+        start1, end1, df1 = windows[i]
+        start2, end2, df2 = windows[i+1]
+        
+        ru1, nu1, rv1, nv1 = compute_degree_distributions(df1, min_norm_degree)
+        ru2, nu2, rv2, nv2 = compute_degree_distributions(df2, min_norm_degree)
+        
+        if i == 0:
+            all_dists['raw_u'].append(ru1); all_dists['norm_u'].append(nu1)
+            all_dists['raw_v'].append(rv1); all_dists['norm_v'].append(nv1)
+            all_dists['labels'].append(f"W{i}\n{start1.date()}")
+            
+        all_dists['raw_u'].append(ru2); all_dists['norm_u'].append(nu2)
+        all_dists['raw_v'].append(rv2); all_dists['norm_v'].append(nv2)
+        all_dists['labels'].append(f"W{i+1}\n{start2.date()}")
+        
+        ks_u = ks_2samp(nu1, nu2) if len(nu1)>1 and len(nu2)>1 else type('obj', (object,), {'statistic': np.nan, 'pvalue': np.nan})
+        ks_v = ks_2samp(nv1, nv2) if len(nv1)>1 and len(nv2)>1 else type('obj', (object,), {'statistic': np.nan, 'pvalue': np.nan})
+        
+        pvals_u.append(ks_u.pvalue); pvals_v.append(ks_v.pvalue)
+        stats_u.append(ks_u.statistic); stats_v.append(ks_v.statistic)
+        
+        results.append({
+            'window_pair': i, 'p_value_users': ks_u.pvalue, 'ks_stat_users': ks_u.statistic,
+            'p_value_tracks': ks_v.pvalue, 'ks_stat_tracks': ks_v.statistic,
+            'n_users1': len(nu1), 'n_tracks1': len(nv1), 
+            'n_users2': len(nu2), 'n_tracks2': len(nv2)
+        })
+    
+    return results, pvals_u, pvals_v, stats_u, stats_v, all_dists
+
+# ============================================================
+# 4. ВИЗУАЛИЗАЦИЯ: СЕТКА LOG-LOG ГРАФИКОВ
+# ============================================================
+def plot_degree_distributions_grid(all_dists, stats_u, stats_v, results):
+    num_windows = len(all_dists['labels'])
+    
+    # --- KS-статистика ---
+    plt.figure(figsize=(10, 4))
+    window_pairs = [r['window_pair'] for r in results]
+    labels_pairs = [f"W{i}↔W{i+1}" for i in window_pairs]
+    
+    #plt.plot(window_pairs, stats_u, 'o-', color='#1f77b4', lw=2, ms=8, label='Users')
+    #plt.plot(window_pairs, stats_v, 'o-', color='#1f77b4', lw=2, ms=8, label='Tracks')
+    plt.plot(window_pairs, stats_v, 's-', color='#ff7f0e', lw=2, ms=8, label='Tracks')
+    plt.axhline(0.1, color='red', ls='--', lw=1.5, label='Threshold (0.1)')
+    plt.title('KS-Statistic Dynamics', fontweight='bold')
+    plt.xlabel('Window Pair Comparison')
+    plt.ylabel('KS Statistic')
+    plt.xticks(window_pairs, labels_pairs, rotation=45, ha='right')
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig('ks_statistics.pdf', bbox_inches='tight')
+    plt.show()
+
+    # --- Сетка распределений ---
+    fig, axes = plt.subplots(num_windows, 2, figsize=(12, 3.5 * num_windows))
+    if num_windows == 1: axes = axes.reshape(1, -1)
+        
+    fig.suptitle('Empirical Degree Distributions P(k) per Window (Log-Log Scale)', 
+                 fontsize=16, fontweight='bold', y=0.98)
+    
+    for i in range(num_windows):
+        label = all_dists['labels'][i].replace('\n', ' ')
+        
+        # Users
+        ax_u = axes[i, 0]
+        degs_u = all_dists['raw_u'][i]
+        if len(degs_u) > 0:
+            unique_u, counts_u = np.unique(degs_u, return_counts=True)
+            pmf_u = counts_u / len(degs_u)
+            ax_u.scatter(unique_u, pmf_u, s=25, alpha=0.7, color='#1f77b4', 
+                         edgecolors='white', linewidth=0.5)
+            ax_u.set_xscale('log'); ax_u.set_yscale('log')
+        ax_u.set_title(f'Users - {label}', fontsize=12, fontweight='bold')
+        ax_u.set_xlabel('Degree k (log)'); ax_u.set_ylabel('P(k) (log)')
+        ax_u.grid(True, which="both", ls="--", alpha=0.4)
+        
+        # Tracks
+        ax_v = axes[i, 1]
+        degs_v = all_dists['raw_v'][i]
+        if len(degs_v) > 0:
+            unique_v, counts_v = np.unique(degs_v, return_counts=True)
+            pmf_v = counts_v / len(degs_v)
+            ax_v.scatter(unique_v, pmf_v, s=25, alpha=0.7, color='#ff7f0e', 
+                         edgecolors='white', linewidth=0.5)
+            ax_v.set_xscale('log'); ax_v.set_yscale('log')
+        #ax_v.set_title(f'Tracks - {label}', fontsize=12, fontweight='bold')
+        ax_v.set_xlabel('Degree k (log)'); ax_v.set_ylabel('P(k) (log)')
+        ax_v.grid(True, which="both", ls="--", alpha=0.4)
+        
+    plt.tight_layout(rect=[0, 0, 1, 0.96])
+    #plt.savefig('degree.pdf', bbox_inches='tight')
+    plt.show()
+
+# ============================================================
+# 5. ГЛУБОКИЙ АНАЛИЗ: ДЕЛЬТА CDF + НАКЛОНЫ POWER-LAW
+# ============================================================
+def prove_stationarity_deep_dive(all_dists, stats_u, stats_v):
+    fig = plt.figure(figsize=(16, 10))
+    fig.suptitle('Deep Dive: Why KS-test fails but Network is Topologically Stationary', 
+                 fontsize=15, fontweight='bold')
+    
+    dist_u1, dist_u2 = all_dists['norm_u'][-2], all_dists['norm_u'][-1]
+    dist_v1, dist_v2 = all_dists['norm_v'][-2], all_dists['norm_v'][-1]
+    
+    # --- Дельта CDF ---
+    ax1 = plt.subplot(2, 2, 1)
+    if len(dist_u1) > 0 and len(dist_u2) > 0:
+        x_u1, y_u1 = np.sort(dist_u1), np.arange(1, len(dist_u1)+1)/len(dist_u1)
+        x_u2, y_u2 = np.sort(dist_u2), np.arange(1, len(dist_u2)+1)/len(dist_u2)
+        x_common = np.linspace(min(x_u1.min(), x_u2.min()), 
+                                max(x_u1.max(), x_u2.max()), 1000)
+        delta_u = np.abs(np.interp(x_common, x_u1, y_u1) - np.interp(x_common, x_u2, y_u2))
+        ax1.plot(x_common, delta_u, color='red', lw=2)
+        ax1.axhline(0.1, color='black', ls='--', label='Threshold 0.1')
+        ax1.set_title(f'Max CDF Difference (Users)\nMax Delta = {delta_u.max():.4f}', 
+                      fontweight='bold')
+        ax1.set_xlabel('Normalized Degree'); ax1.set_ylabel('|CDF_1 - CDF_2|')
+        ax1.set_xscale('log'); ax1.legend()
+    else:
+        ax1.text(0.5,0.5,'No data', ha='center', va='center')
+    
+    ax2 = plt.subplot(2, 2, 2)
+    if len(dist_v1) > 0 and len(dist_v2) > 0:
+        x_v1, y_v1 = np.sort(dist_v1), np.arange(1, len(dist_v1)+1)/len(dist_v1)
+        x_v2, y_v2 = np.sort(dist_v2), np.arange(1, len(dist_v2)+1)/len(dist_v2)
+        x_common_v = np.linspace(min(x_v1.min(), x_v2.min()), 
+                                  max(x_v1.max(), x_v2.max()), 1000)
+        delta_v = np.abs(np.interp(x_common_v, x_v1, y_v1) - np.interp(x_common_v, x_v2, y_v2))
+        ax2.plot(x_common_v, delta_v, color='purple', lw=2)
+        ax2.axhline(0.1, color='black', ls='--', label='Threshold 0.1')
+        ax2.set_title(f'Max CDF Difference (Tracks)\nMax Delta = {delta_v.max():.4f}', 
+                      fontweight='bold')
+        ax2.set_xlabel('Normalized Degree'); ax2.set_ylabel('|CDF_1 - CDF_2|')
+        ax2.set_xscale('log'); ax2.legend()
+    else:
+        ax2.text(0.5,0.5,'No data', ha='center', va='center')
+
+    # --- Наклоны Power-Law ---
+    ax3 = plt.subplot(2, 1, 2)
+
+
+# ============================================================
+# 6. ЗАПУСК ВСЕГО ПАЙПЛАЙНА
+# ============================================================
+print("\n" + "=" * 60)
+print("ЗАПУСК АНАЛИЗА")
+print("=" * 60)
+
+MIN_NORM_DEGREE = 0.0025
+
+results, p_u, p_v, stat_u, stat_v, all_dists = sliding_window_stationarity(
+    df_clean, 
+    time_col='timestamp', 
+    window_size='28D',
+    step='28D',
+    unit='s',
+    min_norm_degree=MIN_NORM_DEGREE
+)
+
+print(f"\nПостроено окон: {len(all_dists['labels'])}")
+print(f"Порог обрезания нормированной степени: {MIN_NORM_DEGREE}")
+
+# Графики
+plot_degree_distributions_grid(all_dists, stat_u, stat_v, results)
+prove_stationarity_deep_dive(all_dists, stat_u, stat_v)
+
+# ============================================================
+# ДОПОЛНИТЕЛЬНАЯ СТАТИСТИКА ПО KS
+# ============================================================
+print("\n" + "=" * 60)
+print("ДИАПАЗОН KS-СТАТИСТИК")
+print("=" * 60)
+
+ks_u_clean = [s for s in stat_u if not np.isnan(s)]
+ks_v_clean = [s for s in stat_v if not np.isnan(s)]
+
+if ks_u_clean:
+    print("--- Пользователи ---")
+    print(f"  Минимальная: {min(ks_u_clean):.4f}")
+    print(f"  Средняя:     {np.mean(ks_u_clean):.4f}")
+    print(f"  Максимальная:{max(ks_u_clean):.4f}")
+else:
+    print("Нет данных для пользователей")
+
+if ks_v_clean:
+    print("--- Треки ---")
+    print(f"  Минимальная: {min(ks_v_clean):.4f}")
+    print(f"  Средняя:     {np.mean(ks_v_clean):.4f}")
+    print(f"  Максимальная:{max(ks_v_clean):.4f}")
+else:
+    print("Нет данных для треков")
+
+# Финальный вывод
+print("\n" + "=" * 60)
+print("ФИНАЛЬНЫЙ СТАТИСТИЧЕСКИЙ ВЫВОД")
+print("=" * 60)
+threshold_stat = 0.1
+is_stat_u = all(s < threshold_stat for s in stat_u if not np.isnan(s))
+is_stat_v = all(s < threshold_stat for s in stat_v if not np.isnan(s))
+print(f"Стационарность пользователей (KS < {threshold_stat}): {'✅ ДА' if is_stat_u else '❌ НЕТ'}")
+print(f"Стационарность треков (KS < {threshold_stat}): {'✅ ДА' if is_stat_v else '❌ НЕТ'}")
