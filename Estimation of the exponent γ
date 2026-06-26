@@ -1,0 +1,107 @@
+import os
+import numpy as np
+import matplotlib.pyplot as plt
+from scipy.stats import linregress
+
+def estimate_gamma_mle(degs, k_min):
+    """
+    Оценка показателя степени γ методом максимального правдоподобия
+    для дискретного степенного распределения P(k) ~ k^{-γ}, k >= k_min.
+    Формула: γ = 1 + n * ( sum_{i=1}^n ln(k_i / (k_min - 0.5)) )^{-1}
+    """
+    k_values = degs[degs >= k_min]
+    n = len(k_values)
+    if n < 5:
+        return np.nan
+    sum_log = np.sum(np.log(k_values / (k_min - 0.5)))
+    gamma = 1 + n / sum_log
+    return gamma
+
+def save_track_degree_pdfs(all_dists, output_dir='.', threshold=10,
+                           fit_color='red', fit_style='--', fit_linewidth=2, dpi=150,
+                           method='mle'):  # 'mle' или 'ls'
+    """
+    Для каждого окна строит распределение степеней треков (PMF) в log-log,
+    добавляет линию регрессии с оценкой gamma методом MLE или LS,
+    подписывает гамму, и сохраняет в отдельный PDF.
+    """
+    os.makedirs(output_dir, exist_ok=True)
+    num_windows = len(all_dists['labels'])
+
+    for i in range(num_windows):
+        degs = all_dists['raw_v'][i]
+        if len(degs) == 0:
+            continue
+
+        unique, counts = np.unique(degs, return_counts=True)
+        pmf = counts / len(degs)
+
+        # --- Оценка gamma ---
+        if method == 'mle':
+            gamma = estimate_gamma_mle(degs, threshold)
+            if np.isnan(gamma):
+                # Если при threshold не хватает точек, пробуем k_min = 1
+                gamma = estimate_gamma_mle(degs, 1)
+            if not np.isnan(gamma):
+                # Находим эмпирическую точку при k >= threshold
+                mask = unique >= threshold
+                if np.sum(mask) == 0:
+                    mask = np.ones_like(unique, dtype=bool)
+                k_min_actual = unique[mask].min()
+                p_min = pmf[unique == k_min_actual][0]
+                # Константа C = p_min * (k_min_actual)^gamma
+                C = p_min * (k_min_actual ** gamma)
+                k_max = degs.max()
+                k_fit = np.logspace(np.log10(k_min_actual), np.log10(k_max), 100)
+                p_fit = C * (k_fit ** (-gamma))
+                label_text = f'MLE: γ = {gamma:.2f}'
+                fit_available = True
+            else:
+                # Если MLE не удалась, переключаемся на LS
+                print(f"Warning: MLE failed for window {i}, using LS fallback.")
+                method = 'ls'
+                fit_available = False
+
+        if method == 'ls' or not fit_available:
+            # Метод наименьших квадратов (регрессия по логарифмам)
+            mask = unique > threshold
+            if np.sum(mask) < 5:
+                mask = unique > 1
+            if np.sum(mask) < 5:
+                slope = None
+            else:
+                log_k = np.log10(unique[mask])
+                log_p = np.log10(pmf[mask])
+                slope, intercept, r_value, p_val, std_err = linregress(log_k, log_p)
+                gamma = -slope
+                label_text = f'LS fit: γ = {gamma:.2f}, R² = {r_value**2:.3f}'
+                k_min_fit = unique[mask].min()
+                k_max_fit = unique[mask].max()
+                k_fit = np.logspace(np.log10(k_min_fit), np.log10(k_max_fit), 100)
+                p_fit = 10**intercept * k_fit**slope
+                fit_available = True
+
+        # --- Построение графика ---
+        plt.figure(figsize=(6, 5))
+        plt.scatter(unique, pmf, s=25, alpha=0.7, color='#ff7f0e',
+                    edgecolors='white', linewidth=0.5)
+        plt.xscale('log')
+        plt.yscale('log')
+        plt.xlabel('Degree k (log)')
+        plt.ylabel('P(k) (log)')
+        label = all_dists['labels'][i].replace('\n', ' ')
+        #plt.title(f'Tracks - {label}')
+        plt.grid(True, which="both", ls="--", alpha=0.4)
+
+        if fit_available:
+            plt.plot(k_fit, p_fit, color=fit_color, linestyle=fit_style,
+                     linewidth=fit_linewidth, label=label_text)
+            plt.legend()
+
+        filename = os.path.join(output_dir, f'track_degree_distribution_W{i}.pdf')
+        plt.tight_layout()
+        plt.savefig(filename, bbox_inches='tight', dpi=dpi)
+        plt.close()
+        print(f"Saved {filename}")
+
+save_track_degree_pdfs(all_dists, output_dir='./track_pdfs', threshold=10, method='mle')
